@@ -1,0 +1,10 @@
+# 更新日志
+
+独立仓库起始版本为 0.5.0（versionCode 107）；此前的开发历史不在本仓库内。
+
+## 0.5.0 — 2026-12-23
+
+- 从 PicoPhone `_agents\hand1216\claws-android` 的当前快照迁出，建立独立 CloudDSH 仓库（Android 主程序，`versionName=0.5.0`、`versionCode=107`）。
+- 新增 `README.md`、`.gitignore`、`CHANGELOG.md`。
+- `build-apk.ps1` 的仓库根改为 `$PSScriptRoot`，不再硬编码旧目录。
+- APK、`.idsig`、`gecko-libs/*.so`、`out/`、`debug.keystore` 只留本地，不进入 git。

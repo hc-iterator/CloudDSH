@@ -1,0 +1,15 @@
+# Local-only build artifacts / large binaries (keep on disk, never commit)
+/out/
+/gecko-libs/
+*.apk
+*.idsig
+*.class
+*.dex
+
+# Signing material
+*.keystore
+*.jks
+
+# Local logs / temp
+*.log
+*.tmp
