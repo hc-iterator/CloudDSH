@@ -2,6 +2,7 @@ package com.claws.term;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.ProgressDialog;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -145,9 +146,12 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     // v0.4.6 OTA：3600 只返回家中 LAN 站点 URL；私有地址 + SHA-256 + 包名校验，不静默安装。
     private static final String OTA_DISCOVERY_URL = "https://3600-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/";
     private static final String OTA_MIME = "application/vnd.android.package-archive";
+    private static final String KEY_OTA_PENDING_APK = "ota_pending_apk_path";
     private TextView p35OtaStatus;
     private volatile boolean otaBusy = false;
     private volatile String otaPendingApkPath = null;
+    private volatile boolean otaLaunchPending = false;
+    private volatile ProgressDialog otaProgressDialog = null;
     private boolean p35LocalMode = false;
     // v0.3.2：本地DSH（家中 PC 经 3500 PC 中转，门禁/取码与云 DSH 同一套滚动码）。
     private static final String LOCAL_DSH_ORIGIN = "https://3500-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn";
@@ -334,19 +338,37 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         // P35：启动自动尝试连接（等视图接管、prefs 读取完成）。
         ui.postDelayed(() -> { if (!p35AutoStarted) { p35AutoStarted = true; p35OnLaunchAutoConnect(); } }, 450);
         // OTA：启动后异步检查一次，不阻塞连接流程、不改连接状态；无新版静默。
-        ui.postDelayed(() -> { if (!isFinishing()) p35OtaCheck(false); }, 1800);
+        try {
+            String op = prefs().getString(KEY_OTA_PENDING_APK, "");
+            if (otaPendingApkPath == null || otaPendingApkPath.isEmpty()) otaPendingApkPath = op;
+        } catch (Throwable ignored) {}
+        ui.postDelayed(() -> {
+            if (!isFinishing() && !otaBusy && (otaPendingApkPath == null || otaPendingApkPath.isEmpty())) p35OtaCheck(false);
+        }, 1800);
     }
 
     @Override protected void onResume() {
         super.onResume();
         ui.removeCallbacks(p35UiTicker);
         ui.post(p35UiTicker);
-        if (otaPendingApkPath != null && Build.VERSION.SDK_INT >= 26
+        if (otaLaunchPending) {
+            otaLaunchPending = false;
+            otaBusy = false;
+        }
+        if (otaPendingApkPath == null || otaPendingApkPath.isEmpty()) {
+            try { otaPendingApkPath = prefs().getString(KEY_OTA_PENDING_APK, ""); } catch (Throwable ignored) {}
+        }
+        if (otaPendingApkPath != null && !otaPendingApkPath.isEmpty() && Build.VERSION.SDK_INT >= 26
                 && getPackageManager().canRequestPackageInstalls()) {
             final String pending = otaPendingApkPath;
             otaPendingApkPath = null;
+            try { prefs().edit().remove(KEY_OTA_PENDING_APK).apply(); } catch (Throwable ignored) {}
             final File f = new File(pending);
-            if (f.exists()) ui.postDelayed(() -> p35OtaStartInstaller(f), 350L);
+            if (f.exists()) {
+                otaBusy = true;
+                otaLaunchPending = true;
+                ui.postDelayed(() -> p35OtaStartInstaller(f), 350L);
+            }
         }
     }
 
@@ -2285,6 +2307,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             c.setReadTimeout(4000);
             c.setRequestMethod("GET");
             c.setRequestProperty("Cache-Control", "no-cache");
+            c.setRequestProperty("Connection", "close");
             int code = c.getResponseCode();
             if (code == 401 || code == 200) return P35_FRONT_DIRECT_DSH;
             if (code != 403) return P35_FRONT_UNKNOWN;
@@ -3736,6 +3759,10 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             if (manual) Toast.makeText(this, "正在检查或下载更新…", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (otaPendingApkPath != null && !otaPendingApkPath.isEmpty()) {
+            if (manual) Toast.makeText(this, "已下载更新，请先允许安装未知应用", Toast.LENGTH_LONG).show();
+            return;
+        }
         otaBusy = true;
         p35OtaSetStatus("检查中…");
         log("[ota] 检查更新 manual=" + manual + " discovery=" + OTA_DISCOVERY_URL);
@@ -3804,66 +3831,118 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         if (otaBusy) { Toast.makeText(this, "正在检查或下载更新…", Toast.LENGTH_SHORT).show(); return; }
         otaBusy = true;
         p35OtaSetStatus("下载中…0%");
+        ui.post(() -> {
+            try {
+                if (otaProgressDialog != null) otaProgressDialog.dismiss();
+                ProgressDialog pd = new ProgressDialog(MainActivity.this);
+                pd.setTitle("正在下载更新 v" + versionName);
+                pd.setMessage("下载中… 0%");
+                pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+                pd.setMax(100);
+                pd.setCancelable(false);
+                pd.show();
+                otaProgressDialog = pd;
+            } catch (Throwable ignored) {}
+        });
         log("[ota] 开始下载 v" + versionName + " (" + remoteCode + ")");
         new Thread(() -> {
             File dir = new File(getCacheDir(), "ota");
             File tmp = new File(dir, "update-" + remoteCode + ".apk.part");
             File out = new File(dir, "update-" + remoteCode + ".apk");
-            HttpURLConnection c = null;
             try {
                 if (!p35OtaIsLanUrl(apkUrl)) throw new Exception("apkUrl 非家中内网地址");
                 if (!dir.exists() && !dir.mkdirs()) throw new Exception("无法创建下载目录");
-                if (tmp.exists()) tmp.delete();
-                c = (HttpURLConnection) new URL(apkUrl).openConnection();
-                c.setInstanceFollowRedirects(false);
-                c.setUseCaches(false);
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(30000);
-                c.setRequestProperty("Cache-Control", "no-cache");
-                int http = c.getResponseCode();
-                if (http != 200) throw new Exception("下载 HTTP " + http);
-                long total = c.getContentLengthLong();
-                InputStream in = c.getInputStream();
-                FileOutputStream fos = new FileOutputStream(tmp);
-                MessageDigest md = MessageDigest.getInstance("SHA-256");
-                byte[] buf = new byte[65536];
-                long got = 0, lastNotify = 0;
-                int lastPct = -1, n;
-                while ((n = in.read(buf)) != -1) {
-                    if (n <= 0) continue;
-                    fos.write(buf, 0, n);
-                    md.update(buf, 0, n);
-                    got += n;
-                    if (got > 500L * 1024L * 1024L) throw new Exception("APK 过大");
-                    if (total > 0) {
-                        int pct = (int) Math.min(100L, got * 100L / total);
-                        if (pct != lastPct && (SystemClock.elapsedRealtime() - lastNotify >= 300 || pct == 100)) {
-                            lastPct = pct; lastNotify = SystemClock.elapsedRealtime();
-                            p35OtaSetStatus("下载中…" + pct + "%");
+                Throwable last = null;
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    HttpURLConnection c = null;
+                    try {
+                        if (tmp.exists()) tmp.delete();
+                        c = (HttpURLConnection) new URL(apkUrl).openConnection();
+                        c.setInstanceFollowRedirects(false);
+                        c.setUseCaches(false);
+                        c.setConnectTimeout(15000);
+                        c.setReadTimeout(30000);
+                        c.setRequestProperty("Cache-Control", "no-cache");
+                        c.setRequestProperty("Connection", "close");
+                        int http = c.getResponseCode();
+                        if (http != 200) throw new Exception("下载 HTTP " + http);
+                        long total = c.getContentLengthLong();
+                        InputStream in = null;
+                        FileOutputStream fos = null;
+                        String actual = null;
+                        try {
+                            in = c.getInputStream();
+                            fos = new FileOutputStream(tmp);
+                            MessageDigest md = MessageDigest.getInstance("SHA-256");
+                            byte[] buf = new byte[65536];
+                            long got = 0, lastNotify = 0;
+                            int lastPct = -1, n;
+                            while ((n = in.read(buf)) != -1) {
+                                if (n <= 0) continue;
+                                fos.write(buf, 0, n);
+                                md.update(buf, 0, n);
+                                got += n;
+                                if (got > 500L * 1024L * 1024L) throw new Exception("APK 过大");
+                                if (total > 0) {
+                                    int pct = (int) Math.min(100L, got * 100L / total);
+                                    if (pct != lastPct && (SystemClock.elapsedRealtime() - lastNotify >= 300 || pct == 100)) {
+                                        lastPct = pct; lastNotify = SystemClock.elapsedRealtime();
+                                        p35OtaSetStatus("下载中…" + pct + "%");
+                                        final int fp = pct;
+                                        ui.post(() -> {
+                                            if (otaProgressDialog != null) {
+                                                otaProgressDialog.setProgress(fp);
+                                                otaProgressDialog.setMessage("下载中… " + fp + "%");
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            fos.flush();
+                            actual = p35OtaHex(md.digest());
+                        } finally {
+                            if (fos != null) { try { fos.close(); } catch (Throwable ignored) {} }
+                            if (in != null) { try { in.close(); } catch (Throwable ignored) {} }
                         }
+                        if (!actual.equalsIgnoreCase(expectedSha)) throw new Exception("SHA-256 不匹配");
+                        if (out.exists()) out.delete();
+                        if (!tmp.renameTo(out)) throw new Exception("保存 APK 失败");
+                        android.content.pm.PackageInfo ai = getPackageManager().getPackageArchiveInfo(out.getAbsolutePath(), 0);
+                        if (ai == null) throw new Exception("APK 无法解析");
+                        if (!getPackageName().equals(ai.packageName)) throw new Exception("包名不匹配: " + ai.packageName);
+                        long code = Build.VERSION.SDK_INT >= 28 ? ai.getLongVersionCode() : ai.versionCode;
+                        if (code != remoteCode) throw new Exception("versionCode 不匹配: " + code);
+                        log("[ota] APK 校验通过 size=" + out.length() + " versionCode=" + code + " sha256=" + actual);
+                        otaBusy = false;
+                        p35OtaSetStatus("下载完成，准备安装");
+                        ui.post(() -> {
+                            if (otaProgressDialog != null) { try { otaProgressDialog.dismiss(); } catch (Throwable ignored) {} otaProgressDialog = null; }
+                            p35OtaInstallApk(out, versionName);
+                        });
+                        return;
+                    } catch (Throwable te) {
+                        last = te;
+                        if (tmp.exists()) tmp.delete();
+                        if (attempt < 2) {
+                            log("[ota] 下载失败 attempt=" + attempt + ": " + te + " → 重试一次");
+                            p35OtaSetStatus("下载失败，正在重试…");
+                            try { Thread.sleep(800L); } catch (InterruptedException ie) { break; }
+                        }
+                    } finally {
+                        if (c != null) { try { c.disconnect(); } catch (Throwable ignored) {} }
                     }
                 }
-                fos.flush(); fos.close(); in.close();
-                String actual = p35OtaHex(md.digest());
-                if (!actual.equalsIgnoreCase(expectedSha)) throw new Exception("SHA-256 不匹配");
-                if (out.exists()) out.delete();
-                if (!tmp.renameTo(out)) throw new Exception("保存 APK 失败");
-                android.content.pm.PackageInfo ai = getPackageManager().getPackageArchiveInfo(out.getAbsolutePath(), 0);
-                if (ai == null) throw new Exception("APK 无法解析");
-                if (!getPackageName().equals(ai.packageName)) throw new Exception("包名不匹配: " + ai.packageName);
-                long code = Build.VERSION.SDK_INT >= 28 ? ai.getLongVersionCode() : ai.versionCode;
-                if (code != remoteCode) throw new Exception("versionCode 不匹配: " + code);
-                log("[ota] APK 校验通过 size=" + out.length() + " versionCode=" + code + " sha256=" + actual);
-                otaBusy = false;
-                p35OtaSetStatus("下载完成，准备安装");
-                ui.post(() -> p35OtaInstallApk(out, versionName));
+                throw (last == null ? new Exception("下载失败") : last);
             } catch (Throwable t) {
                 if (tmp.exists()) tmp.delete();
                 otaBusy = false;
                 log("[ota] 下载/校验失败: " + t);
                 p35OtaSetStatus("更新失败");
-                ui.post(() -> Toast.makeText(MainActivity.this, "更新失败: " + t.getMessage(), Toast.LENGTH_LONG).show());
-            } finally { if (c != null) { try { c.disconnect(); } catch (Throwable ignored) {} } }
+                ui.post(() -> {
+                    if (otaProgressDialog != null) { try { otaProgressDialog.dismiss(); } catch (Throwable ignored) {} otaProgressDialog = null; }
+                    Toast.makeText(MainActivity.this, "更新失败: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
         }, "claws-ota-download").start();
     }
 
@@ -3877,6 +3956,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         if (apk == null || !apk.exists()) { Toast.makeText(this, "APK 不存在", Toast.LENGTH_SHORT).show(); return; }
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             otaPendingApkPath = apk.getAbsolutePath();
+            try { prefs().edit().putString(KEY_OTA_PENDING_APK, otaPendingApkPath).apply(); } catch (Throwable ignored) {}
             log("[ota] 未允许安装未知来源应用 → 打开系统授权页");
             Toast.makeText(this, "请允许从 CloudDSH 安装未知应用，返回后自动继续", Toast.LENGTH_LONG).show();
             try {
@@ -3903,6 +3983,8 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             log("[ota] 启动系统安装器 uri=" + uri);
             startActivity(i);
         } catch (Throwable t) {
+            otaBusy = false;
+            otaLaunchPending = false;
             log("[ota] 启动系统安装器失败: " + t);
             Toast.makeText(this, "无法启动安装器: " + t.getMessage(), Toast.LENGTH_LONG).show();
         }
