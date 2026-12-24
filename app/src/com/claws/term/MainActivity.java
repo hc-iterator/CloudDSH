@@ -53,6 +53,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
 
@@ -2894,6 +2895,7 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     /** @param fromSelfHeal true=rebuild 成功后的自动续连，清空 selfHealAttempts 会无限 rebuild，所以保留上一轮的尝试计数。 */
     private void beginConnect(boolean fromSelfHeal) {
         if (connecting || urlReady) return;
+        if (p35CloudFreeze()) log("[safety] 云主机保护窗口(12/24-25)：允许连接/读/查；禁 rebuildHost，connect 将跳过 up.sh 只读 token");
         long p35tn = SystemClock.elapsedRealtime();
         if (!fromSelfHeal || p35ConnectT0 <= 0L) p35ConnectT0 = p35tn;
         p35ConnectLastT = p35tn;
@@ -2967,6 +2969,18 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
         p35Timing("beginConnect → connect thread launched");
     }
 
+    /**
+     * 2026-12-24/25 用户令：云主机保护窗口。绝对不许重启云主机 / 调 rebuildHost、createHost、deleteHost、admin*；
+     * 可以连接、读、查。窗口内 App 禁用 48h 自愈 rebuildHost，并跳过会重启云侧服务的 `bash ~/up.sh`（只读 token）。
+     */
+    private static boolean p35CloudFreeze() {
+        try {
+            Calendar c = Calendar.getInstance();
+            return c.get(Calendar.YEAR) == 2026 && c.get(Calendar.MONTH) == Calendar.DECEMBER
+                    && (c.get(Calendar.DAY_OF_MONTH) == 24 || c.get(Calendar.DAY_OF_MONTH) == 25);
+        } catch (Throwable t) { return false; }
+    }
+
     /** 失败收尾（仅 UI 线程）：当前进行中的那一步标失败，按钮恢复为「连接」。 */
     private void failFlow(String detail) {
         log("[fail] " + detail);
@@ -2990,6 +3004,10 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
      * 一次连接尝试最多自动 rebuild 一次；成功打开 DSH 后 onDshUrlReady 清零计数。
      */
     private boolean startHostSelfHeal(String why) {
+        if (p35CloudFreeze()) {
+            log("[safety] 云主机保护窗口(12/24-25)：禁止 rebuildHost 自愈，已拦截（" + why + "）");
+            return false;
+        }
         if (selfHealing || selfHealAttempts >= 1) return false;
         if (!hostHealEligible) return false;
         final String hid = hostId;
@@ -3013,6 +3031,10 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
 
     private void runHostSelfHeal(final int seq, final String hid, final String why) {
         try {
+            if (p35CloudFreeze()) {
+                log("[safety] 云主机保护窗口(12/24-25)：runHostSelfHeal 拒绝调用 rebuildHost");
+                return;
+            }
             log("[heal] 调用 rebuildHost（最长等 5 分钟）…");
             JSONObject rb = rpc("rebuildHost", new JSONObject().put("hostId", hid), 300000);
             data(rb);
@@ -3055,6 +3077,17 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
     private synchronized void startUp() {
         if (opened || upSent) return;
         upSent = true; upRetried = false; polling = true; pollCount = 0;
+        if (p35CloudFreeze()) {
+            // 用户令 12/24-25：不许重启云侧/调 rebuildHost。up.sh 会重启 token_agent/dsh_door/dsh 等，跳过它，只读已有 token。
+            upRetried = true;
+            awaitingUpReady = false; upReady = true; upStartedAt = 0L; upWaitTicks = 0;
+            synchronized (outBuf) { outBuf.setLength(0); }
+            log("[safety] 云主机保护窗口(12/24-25)：跳过 bash ~/up.sh（会重启云侧服务），改为只读 cat /tmp/dsh_token.txt");
+            p35Timing("startUp: FROZEN → 只读 cat /tmp/dsh_token.txt（未执行 up.sh）");
+            sendInput("cat /tmp/dsh_token.txt\n");
+            schedulePoll(2000);
+            return;
+        }
         awaitingUpReady = true; upReady = false; upStartedAt = System.currentTimeMillis(); upWaitTicks = 0;
         log("[up] send bash ~/up.sh（等 __UP_READY__ 后才读 token）");
         p35Timing("startUp → send bash up.sh");
@@ -3102,6 +3135,12 @@ public class MainActivity extends Activity implements LocalProxy.AssetSource {
             return;
         }
         if (pollCount >= 60) {
+            if (p35CloudFreeze()) {
+                polling = false;
+                log("[safety] 保护窗口：只读读取 DSH 地址 60 次仍未得，不重发 up.sh、不自动自愈");
+                failFlow("保护窗口：未获取到 DSH 地址（未执行 up.sh）");
+                return;
+            }
             if (!upRetried) {
                 upRetried = true; pollCount = 0;
                 awaitingUpReady = true; upReady = false; upStartedAt = System.currentTimeMillis(); upWaitTicks = 0;
