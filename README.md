@@ -6,10 +6,16 @@ CloudDSH 是 DeepSeek Harness（DSH）多端客户端与生态项目的独立仓
 
 ## 云主机转接家中 DSH（最新）
 
-https://3500-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/__door/enter?client=phone&code=22204232&next=%2F
+https://3500-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/__door/enter?client=phone&code=51511772&next=%2F
 
 这是 3400/3500 前门的滚动码入口链接（`client=phone`）。实测 `302 → dsh_door cookie → GET / 200`，页面标题 DeepSeek Harness。非一次性；成功使用会 Set-Cookie 24h；`code` 在滚动窗口 ±5 内有效，若之后有人新取 phone code 把 counter 推过 n+5 则失效（届时重新取码更新本链接）。
 
+## 下载（云主机直链）
+
+- **Chrome 安卓版（Chromium 138，Android 9 可用）**：https://8090-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/Chromium-138-Android-ChromePublic.apk
+- 电脑版 Chrome 安装包：https://8090-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/ChromeStandaloneSetup64.exe
+- 最新 CloudDSH Android 版 v0.5.5：https://8090-0fac9b35-57fc-4db6-85af-402bb29bb491.sandbox.dormice.clawsgo.cn/CloudDSH-v0.5.5-20261230.apk
+- 家中 DSH 转接短链：https://tinyurl.com/238frpve
 ## 目录
 
 | 路径 | 说明 |
